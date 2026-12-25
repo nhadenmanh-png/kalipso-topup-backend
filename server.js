@@ -1,4 +1,102 @@
 import express from "express";
+
+const app = express();
+app.use(express.json());
+
+const PORT = process.env.PORT || 3000;
+
+// 1) Endpoint ឆែក ID (ត្រៀមសម្រាប់ Provider API)
+app.post("/api/game/check-id", async (req, res) => {
+  const { game, userId, serverId } = req.body || {};
+  if (!userId) {
+    return res.status(400).json({ ok: false, message: "សូមបញ្ចូល Player ID" });
+  }
+
+  if (!process.env.GAME_CHECK_API_URL) {
+    return res.json({
+      ok: false,
+      mode: "manual",
+      message: "មិនទាន់ភ្ជាប់ API ឆែកឈ្មោះ — ផ្ទៀងផ្ទាត់ដោយដៃ"
+    });
+  }
+
+  try {
+    const r = await fetch(process.env.GAME_CHECK_API_URL, {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        "X-API-Key": process.env.GAME_CHECK_API_KEY || ""
+      },
+      body: JSON.stringify({ game, userId, serverId })
+    });
+    const data = await r.json();
+    const nickname = data.nickname || data.username || data.data?.nickname || "";
+    if (!r.ok || !nickname) {
+      return res.status(404).json({ ok: false, message: "រកមិនឃើញឈ្មោះគណនី" });
+    }
+    return res.json({ ok: true, nickname });
+  } catch (err) {
+    return res.status(500).json({ ok: false, message: err.message });
+  }
+});
+
+// 2) Webhook ទទួលពី Provider (តាមលក្ខខណ្ឌ Hariki ដែលប្រើ Webhook)
+app.post("/api/webhook/topup", async (req, res) => {
+  const secret = req.headers["x-webhook-secret"];
+  if (process.env.WEBHOOK_SECRET && secret !== process.env.WEBHOOK_SECRET) {
+    return res.status(401).json({ ok: false, message: "Invalid webhook secret" });
+  }
+  console.log("Webhook received:", req.body);
+  return res.json({ ok: true });
+});
+
+// 3) បង្កើត Order: សាក Auto Top-Up បើមាន Key, បើគ្មាន ផ្ញើទៅ Telegram
+app.post("/api/orders", async (req, res) => {
+  const order = req.body || {};
+  const orderId = "KLP-" + Date.now();
+
+  let status = "pending_manual";
+  let providerResponse = null;
+
+  if (process.env.TOPUP_PROVIDER_URL && process.env.TOPUP_PROVIDER_KEY) {
+    try {
+      const r = await fetch(process.env.TOPUP_PROVIDER_URL, {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          "X-API-Key": process.env.TOPUP_PROVIDER_KEY
+        },
+        body: JSON.stringify({ ...order, referenceNo: orderId })
+      });
+      providerResponse = await r.json();
+      status = r.ok ? "processing_auto" : "failed_auto";
+    } catch (err) {
+      status = "failed_auto";
+      providerResponse = { error: err.message };
+    }
+  }
+
+  // ផ្ញើដំណឹងទៅ Telegram Bot (បើបានកំណត់ TG_BOT_TOKEN និង TG_CHAT_ID)
+  if (process.env.TG_BOT_TOKEN && process.env.TG_CHAT_ID) {
+    const text =
+      `Order: ${orderId}\n` +
+      `Status: ${status}\n` +
+      `Game: ${order.game || "-"}\n` +
+      `ID: ${order.userId || "-"} (${order.serverId || "-"})\n` +
+      `Package: ${order.packageName || order.packageId || "-"}\n` +
+      `Amount: ${order.amount || "-"}`;
+
+    await fetch(`https://api.telegram.org/bot${process.env.TG_BOT_TOKEN}/sendMessage`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ chat_id: process.env.TG_CHAT_ID, text })
+    }).catch(() => {});
+  }
+
+  return res.json({ ok: true, orderId, status, providerResponse });
+});
+
+app.listen(PORT, () => console.log(`Server running on ${PORT}`));import express from "express";
 import cors from "cors";
 import crypto from "crypto";
 import "dotenv/config";
